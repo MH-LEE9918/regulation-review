@@ -91,6 +91,7 @@
     ? `작업을 중단했습니다. 완료된 조문 ${job.partial.results.length}개는 보관했습니다.` : '작업을 중단했습니다. 완료된 조문이 없습니다.';
 
   async function server(body, job) {
+    await storedReady; // whether the server holds a key is known only after this
     const m = mode(), key = stored[m] ? '' : keyOf(m);
     if (!key && !stored[m]) throw new Fail(`${PROVIDERS[m].label} ${m === 'openai' ? 'API 키를' : 'API 토큰을'} 먼저 입력해 주세요.`, 401);
     const controller = new AbortController();
@@ -99,7 +100,14 @@
       let response;
       try {
         response = await realFetch(SERVER, { method: 'POST', signal: controller.signal,
-          headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: 'Bearer ' + key } : {}) }, body: JSON.stringify({ provider: m, ...body }) });
+          headers: { 'Content-Type': 'application/json', 'X-Ticket': '1', ...(key ? { Authorization: 'Bearer ' + key } : {}) }, body: JSON.stringify({ provider: m, ...body }) });
+        // The server on this PC answers with a ticket at once: a browser keeps only 6 requests open to it, which would
+        // leave 4 of the 10 articles waiting. Vercel ignores the header and answers directly.
+        const ticket = response.status === 202 ? (await response.json()).ticket : '';
+        while (response.status === 202) {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          response = await realFetch(SERVER + '?ticket=' + ticket, { signal: controller.signal, cache: 'no-store' });
+        }
       } catch (error) {
         if (error.name === 'AbortError') throw error;
         throw new Fail('검토 서버에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.', 503);
@@ -207,7 +215,7 @@
   function baseRecord(item, filename) {
     return { law_name: item.law_name, article_id: item.article_id || 'unknown', article_title: item.article_title || '',
       old_text: item.mode === 'proposed_only' ? null : item.old_text || null, new_text: item.new_text || null,
-      source_file: filename, document_context: documentContext(item, filename) };
+      source_file: filename, review_slot: item.slot || null, document_context: documentContext(item, filename) };
   }
   function failedRecord(item, filename, message) {
     return { ...baseRecord(item, filename), model: 'not_connected', reason: message, is_administrative_regulation: 'uncertain',
@@ -239,7 +247,7 @@
       missing_information: res.missing_information || [], assessment_basis: 'proposed_regulatory_relationship',
       norm_analysis: {
         workflow_version: 'two-agent-web-v1', input_mode: res.input_mode, direction: res.direction, direction_label: res.direction_label,
-        change_subtype: res.change_subtype, hold_reason: res.hold_reason, hold_kinds: res.hold_kinds, verdict: res.verdict,
+        report: res.report || null, change_subtype: res.change_subtype, hold_reason: res.hold_reason, hold_kinds: res.hold_kinds, verdict: res.verdict,
         non_target_type: res.non_target_type, non_target_type_label: res.non_target_type_label, non_target_type_reason: res.non_target_type_reason,
         change_report: res.change_report, marked_changes: res.marked_changes, elements: res.elements, exclusion: res.exclusion,
         change_analysis: { direction: res.direction, change_type: res.change_subtype, change_reason: res.change_reason,
@@ -250,13 +258,52 @@
       } };
   }
 
-  async function reviewOne(job, item, all, filename) {
-    if (item.mode === 'amendment' && item.old_text && item.new_text && squash(item.old_text) === squash(item.new_text)) return identicalRecord(item, filename);
+  // ---------- unchanged articles: decided by rule, never sent to the AI ----------
+  const own = /^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?/; // an article's own number
+  // Characters that look the same but have different codes, depending on where the text was copied from.
+  const sameShape = t => squash(t).replace(/[\u200b\u200c\u200d\u2060\u00ad]/g, '').replace(/[ㆍ・･·‧•∙⋅․]/g, '·').replace(/[“”„‟＂]/g, '"').replace(/[‘’‚‛＇]/g, "'")
+    .replace(/[‐‑‒–—―−－]/g, '-').replace(/[∼～〜]/g, '~').replace(/[（]/g, '(').replace(/[）]/g, ')').replace(/[「｢]/g, '｢').replace(/[」｣]/g, '｣').replace(/，/g, ',').replace(/．/g, '.');
+  // 개정안 written only as "(현행과 같음)" or dashes: the same heading and the same 항·호·목 marks, and nothing else.
+  function onlyKept(item) {
+    if (item.marked?.proposed?.length) return false;
+    const KEPT = /\(현행과같음\)|-{2,}[.,;:]?/g, next = sameShape(item.new_text);
+    if (!next.match(KEPT)) return false;
+    const rest = next.replace(KEPT, '');
+    if (rest === sameShape(item.old_text).replace(/\(생략\)/g, '') && /\(생략\)/.test(sameShape(item.old_text))) return true;
+    const HEAD = /^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*(?:[(（][^)）]*[)）])?/, MARK = /^\s*((?:[①-⑳]|\d+(?:의\d+)?[.)]|[가-하][.)]))/;
+    const shape = text => {
+      const head = HEAD.exec(text)?.[0] || '', marks = [];
+      for (const line of text.slice(head.length).split('\n')) { const m = MARK.exec(line); if (m) marks.push(sameShape(m[1])); }
+      return { head: sameShape(head), marks: marks.join('') };
+    };
+    const before = shape(item.old_text), after = shape(item.new_text);
+    return before.head === after.head && before.marks === after.marks && rest === after.head + after.marks;
+  }
+  // The finished record of an article that needs no AI, or null.
+  function unchangedRecord(item, filename) {
+    if (item.mode !== 'amendment' || !item.old_text || !item.new_text) return null;
+    if (squash(item.old_text) === squash(item.new_text)) return identicalRecord(item, filename);
+    const record = (type, why) => {
+      const r = { ...identicalRecord(item, filename), change_type: type, regulation_reason: why, change_reason: '[실질 변경 없음] ' + why };
+      r.norm_analysis.identical_note = why;
+      return r;
+    };
+    if (item.renumbered_from && sameShape(item.old_text.replace(own, '')) === sameShape(item.new_text.replace(own, '')))
+      return record('editorial', `조문 번호만 ${item.renumbered_from}에서 ${item.article_id}로 바뀌고 내용은 같아 AI 검토를 생략했습니다. 번호를 잘못 넣은 것은 아닌지 확인해 주세요.`);
+    if (sameShape(item.old_text) === sameShape(item.new_text)) return record('editorial', '가운뎃점·따옴표 같은 기호의 모양만 다르고 글자는 모두 같아 AI 검토를 생략했습니다.');
+    if (onlyKept(item)) return record('unchanged', '개정안이 "(현행과 같음)" 또는 줄표로만 적혀 있어 바뀐 내용이 없으므로 AI 검토를 생략했습니다.');
+    return null;
+  }
+
+  async function reviewOne(job, item, all, filename, task = {}) {
     const rows = documentRows(item, all), sent = forServer(item);
+    if (item.renumbered_from) sent.old_text = item.old_text.replace(own, item.article_id);
     let diff = null, timing = [];
-    if (item.mode === 'amendment') { const d = await server({ stage: 'diff', item: sent, rows }, job); diff = d.diff; if (d.timing) timing.push(d.timing); }
+    if (item.mode === 'amendment') { beginStage(task, 'diff'); const d = await server({ stage: 'diff', item: sent, rows }, job); diff = d.diff; if (d.timing) timing.push(d.timing); }
     if (job.cancelled) throw Object.assign(new Error('cancelled'), { name: 'AbortError' });
+    beginStage(task, 'review');
     const r = await server({ stage: 'review', item: sent, rows, diff, same_law: sameLaw(item, all) }, job);
+    endStage(task);
     if (r.timing) timing.push(r.timing);
     const record = reviewedRecord(item, filename, r.result);
     // How long each stage took and which AI calls it made (kept in the result and the JSON export).
@@ -267,17 +314,81 @@
   // ---------- one pool of AI work for every document ----------
   // Articles from all files share the CONCURRENCY slots, first come first served, so the next file's articles start
   // while the previous file is still waiting on its slowest article.
-  const pool = { queue: [], running: 0 };
+  const pool = { queue: [], running: 0, active: new Set() };
+  // ---------- time left ----------
+  // Seconds each AI step took, as seen by this browser: the last ones measured here (kept per provider), topped up
+  // with typical figures until there are enough. Answers vary a lot (3 to 60 seconds, a rejected answer is asked again),
+  // so the rest of the work is played through many times with these figures instead of using one average.
+  const TYPICAL = { diff: [2, 3, 3, 3, 4, 4, 4, 5, 6, 7, 9, 12, 17, 28, 38], review: [15, 17, 18, 20, 20, 21, 21, 22, 24, 25, 27, 31, 37, 49, 60] };
+  const KEEP = 60, ENOUGH = 20;
+  const timesKey = () => 'lawjudge.web.seconds.' + mode();
+  function measured() {
+    try { const v = JSON.parse(store.getItem(timesKey())); if (Array.isArray(v?.diff) && Array.isArray(v?.review)) return v; } catch { /* none yet */ }
+    return { diff: [], review: [] };
+  }
+  function endStage(task) {
+    if (!task.stage) return;
+    const all = measured();
+    all[task.stage] = [...all[task.stage], Math.round((Date.now() - task.since) / 100) / 10].slice(-KEEP);
+    try { store.setItem(timesKey(), JSON.stringify(all)); } catch { /* storage full or blocked */ }
+    task.stage = '';
+  }
+  const beginStage = (task, stage) => { endStage(task); task.stage = stage; task.since = Date.now(); };
+  function samples() {
+    const own = measured();
+    return Object.fromEntries(['diff', 'review'].map(k => [k, (own[k].length < ENOUGH ? [...own[k], ...TYPICAL[k]] : own[k]).slice().sort((a, b) => a - b)]));
+  }
+  // What a step that has already run for `spent` seconds may still need; past every known case, a third of that again.
+  const further = (list, spent, chance) => {
+    const from = list.findIndex(v => v > spent);
+    return from < 0 ? Math.max(8, spent / 3) : list[from + Math.floor(chance * (list.length - from))] - spent;
+  };
+  // Plays the rest of the work through; returns the possible seconds until the tasks picked by `mine` are done, sorted.
+  function playThrough(mine) {
+    const now = Date.now(), list = [...pool.active], s = samples(), ends = [];
+    if (!list.some(mine) && !pool.queue.some(mine)) return [0];
+    let seed = 7;
+    const chance = () => (seed = (seed * 48271) % 2147483647) / 2147483647; // the same draws every time, so the figure does not flicker
+    for (let n = pool.queue.length > 200 ? 30 : 120; n > 0; n--) {
+      const slots = Array.from({ length: CONCURRENCY }, () => 0);
+      let end = 0;
+      list.forEach((t, i) => {
+        const spent = t.stage ? (now - t.since) / 1000 : 0;
+        slots[i] = t.stage === 'review' ? further(s.review, spent, chance()) : further(s.diff, spent, chance()) + further(s.review, 0, chance());
+        if (mine(t)) end = Math.max(end, slots[i]);
+      });
+      for (const t of pool.queue) {
+        const i = slots.indexOf(Math.min(...slots));
+        slots[i] += (t.steps === 1 ? 0 : further(s.diff, 0, chance())) + further(s.review, 0, chance());
+        if (mine(t)) end = Math.max(end, slots[i]);
+      }
+      ends.push(end);
+    }
+    return ends.sort((a, b) => a - b);
+  }
+  function status() {
+    const list = [...pool.active], ends = playThrough(() => true), at = share => Math.round(ends[Math.floor(ends.length * share)]);
+    return { waiting: pool.queue.length, diff: list.filter(t => t.stage === 'diff').length, review: list.filter(t => t.stage === 'review').length, seconds: at(0.5), late: at(0.9) };
+  }
+  // The file's share of its expected time that has passed, 0–99; never goes back.
+  function percentOf(progress) {
+    if (progress.phase !== 'reviewing' || !progress.began) return undefined;
+    const ends = playThrough(t => t.job.progress === progress), left = ends[Math.floor(ends.length / 2)], spent = (Date.now() - progress.began) / 1000;
+    progress.shown = Math.max(progress.shown || 0, Math.min(99, Math.floor(spent * 100 / (spent + left || 1))));
+    return progress.shown;
+  }
   const cancelledError = () => Object.assign(new Error('cancelled'), { name: 'AbortError' });
-  function schedule(job, fn) {
-    return new Promise((resolve, reject) => { pool.queue.push({ job, fn, resolve, reject }); pump(); });
+  function schedule(job, fn, steps = 2) {
+    return new Promise((resolve, reject) => { pool.queue.push({ job, fn, steps, resolve, reject }); pump(); });
   }
   function pump() {
     while (pool.running < CONCURRENCY && pool.queue.length) {
       const task = pool.queue.shift();
       if (task.job.cancelled) { task.reject(cancelledError()); continue; }
       pool.running++;
-      Promise.resolve().then(task.fn).then(task.resolve, task.reject).finally(() => { pool.running--; pump(); });
+      task.started = Date.now();
+      pool.active.add(task);
+      Promise.resolve().then(() => task.fn(task)).then(task.resolve, task.reject).finally(() => { pool.running--; pool.active.delete(task); pump(); });
     }
   }
   function dropQueued(job) {
@@ -318,27 +429,32 @@
     job.onCancel = () => { for (const other of task.batch) if (other === task || !other.attached) cancelTask(other); };
     return task.promise;
   }
-  window.WebBackend = { prefetch };
+  window.WebBackend = { prefetch, status };
 
   // Reviews the marked items of a document; the rest stay as context. Returns the saved run.
-  async function reviewDocument(job, { filename, all, preprocessing, previous }) {
+  async function reviewDocument(job, { filename, all, preprocessing, previous, source }) {
     const targets = all.filter(i => i.review !== false);
     if (!targets.length) throw new Fail('검토할 조문이 없습니다.');
     const total = targets.length, results = new Array(total);
     let done = 0, unavailable = 0, fatal = '';
+    // Unchanged articles are finished before the AI starts and are not part of the progress figures.
+    const work = [];
+    targets.forEach((item, k) => { results[k] = unchangedRecord(item, filename); if (!results[k]) work.push([item, k]); });
+    const skipped = total - work.length, skipNote = skipped ? ` 현행과 같은 조문 ${skipped}개는 AI에 보내지 않고 규칙으로 처리했습니다.` : '';
     const runId = crypto.randomUUID();
     const amendments = targets.map(i => ({ ...baseRecord(i, filename), mode: i.mode, marked: i.marked || null, formatting: i.formatting || null }));
     const runOf = status => ({ run_id: runId, filename, created_at: new Date().toISOString(),
       results: results.filter(Boolean), amendments: amendments.filter((_, k) => results[k]),
       document_rows: all.map(i => ({ law_name: i.law_name, article_id: i.article_id, article_title: i.article_title, old_text: i.old_text, new_text: i.new_text, mode: i.mode })),
-      preprocessing, previous_run_id: previous || null,
+      preprocessing, previous_run_id: previous || null, source_hwpx: source || null,
       completion: { status, total_articles: total } });
-    job.progress = { phase: 'reviewing', total_articles: total, completed_articles: 0, filename,
-      detail: `AI 심사관이 조문 ${total}개를 판단기준서로 검토합니다.` };
-    await Promise.all(targets.map((item, k) => schedule(job, async () => {
+    job.progress = { phase: 'reviewing', began: Date.now(), total_articles: work.length || total, completed_articles: work.length ? 0 : total, filename,
+      detail: (work.length ? `AI 심사관이 조문 ${work.length}개를 판단기준서로 검토합니다.` : '') + skipNote };
+    if (skipped) job.partial = runOf('interrupted');
+    await Promise.all(work.map(([item, k]) => schedule(job, async task => {
       job.progress = { ...job.progress, article_id: item.article_id };
       try {
-        results[k] = fatal ? failedRecord(item, filename, fatal) : await reviewOne(job, item, all, filename);
+        results[k] = fatal ? failedRecord(item, filename, fatal) : await reviewOne(job, item, all, filename, task);
       } catch (error) {
         if (job.cancelled) return;
         results[k] = failedRecord(item, filename, error.message);
@@ -348,9 +464,9 @@
       }
       done++;
       job.progress = { ...job.progress, completed_articles: done, unavailable_articles: unavailable,
-        detail: fatal ? 'AI 연결 문제로 남은 조문은 판단 보류로 표시합니다: ' + fatal : `AI 심사관이 조문을 검토하고 있습니다 (${done}/${total}).` };
+        detail: fatal ? 'AI 연결 문제로 남은 조문은 판단 보류로 표시합니다: ' + fatal : `AI 심사관이 조문을 검토하고 있습니다 (${done}/${work.length}).${skipNote}` };
       job.partial = runOf('interrupted');
-    }).catch(() => {})));
+    }, item.mode === 'amendment' ? 2 : 1).catch(() => {})));
     if (job.cancelled) {
       if (job.partial?.results.length && !job.discard) await saveRun(job.partial);
       return null;
@@ -361,10 +477,10 @@
 
   async function uploadJob(job, blob, filename) {
     job.progress = { phase: 'extracting', filename, detail: '문서의 본문과 표를 읽고 있습니다.' };
-    let doc;
+    let doc, source = null;
     if (/\.hwpx$/i.test(filename)) {
       if (!window.HwpxReader) throw new Fail('한글 파일 읽기 도구를 불러오지 못했습니다. 새로고침해 주세요.');
-      try { doc = await HwpxReader.read(await blob.arrayBuffer(), filename); }
+      try { source = await blob.arrayBuffer(); doc = await HwpxReader.read(source, filename); }
       catch (error) { throw new Fail(error.message); }
     } else if (/\.csv$/i.test(filename)) doc = csvItems(await blob.text(), filename);
     else throw new Fail('한글(HWPX)과 엑셀(XLSX) 파일만 올릴 수 있습니다.');
@@ -372,14 +488,39 @@
     const skipped = doc.items.filter(i => i.review === false).length;
     const preprocessing = { method: /\.hwpx$/i.test(filename) ? 'web-hwpx' : 'web-csv', articles: doc.items.length - skipped, warnings: doc.warnings,
       blue_filter: doc.blue_filter == null ? undefined : { applied: !!doc.blue_filter, total: doc.items.length, kept: doc.items.length - skipped, skipped } };
-    return reviewDocument(job, { filename: filename.replace(/\s*\(엑셀\)\.csv$/i, '.xlsx'), all: doc.items, preprocessing });
+    return reviewDocument(job, { filename: filename.replace(/\s*\(엑셀\)\.csv$/i, '.xlsx'), all: doc.items, preprocessing, source });
   }
 
-  function manualItem(body) {
-    const oldText = String(body.old || '').trim(), newText = String(body.new || '').trim();
+  // Pasted text holding several articles is split at each article heading ("제1조(목적) …", "제2조 …"), not at a mere
+  // reference such as "제2조 및 …" or "제2조 제1항에 …". Returns null when there is no heading or a number repeats.
+  const HEADING = /(?:^|\n|[.。]\s+(?=제\s*\d+\s*조(?:\s*의\s*\d+)?\s*[(（]))[ \t]*(제\s*\d+\s*조(?:\s*의\s*\d+)?)(?=\s*[(（]|\s+(?!제\s*\d+\s*(?:항|호|조)|및|또는|부터|내지|와\s|과\s)\S)/g;
+  function manualParts(text) {
+    const found = [...text.matchAll(HEADING)].map(m => ({ id: m[1].replace(/\s+/g, ''), at: m.index + m[0].length - m[1].length }));
+    if (!found.length || new Set(found.map(f => f.id)).size !== found.length) return null;
+    return new Map(found.map((f, k) => [f.id, text.slice(k ? f.at : 0, found[k + 1]?.at).trim()]));
+  }
+  function manualItems(body) {
+    // Button labels that come along when an article is copied from 국가법령정보센터.
+    const clean = t => String(t || '').split('\n').filter(line => !/^\s*(?:\S*버튼|연혁)\s*$/.test(line)).join('\n').trim();
+    const oldText = clean(body.old), newText = clean(body.new);
+    const law_name = String(body.law_name || '').trim() || '직접 입력';
+    const make = (id, o, n) => ({ law_name, article_id: id, article_title: '', old_text: o, new_text: n, mode: 'amendment', review: true, source: '직접 입력' });
+    const before = oldText ? manualParts(oldText) : new Map(), after = newText ? manualParts(newText) : null;
+    if (before && after && new Set([...before.keys(), ...after.keys()]).size > 1) {
+      // A renumbered article keeps its title: "제3조(목적)" → "제1조(목적)" is one article, not one gone and one new.
+      const renumbered = new Map();
+      const titleOf = t => squash((/^\s*제\s*\d+\s*조(?:\s*의\s*\d+)?\s*[(（]([^)）]+)[)）]/.exec(t) || [])[1]);
+      for (const [id, n] of after) if (!before.has(id) && titleOf(n)) {
+        const same = [...before].filter(([old, t]) => !after.has(old) && titleOf(t) === titleOf(n));
+        if (same.length === 1) { before.delete(same[0][0]); before.set(id, same[0][1]); renumbered.set(id, same[0][0]); }
+      }
+      // An article pasted only on the 현행 side may be unchanged, deleted or forgotten: ask instead of guessing.
+      const left = [...before.keys()].filter(id => !after.has(id));
+      if (left.length) throw new Fail(`${left.join(', ')}: 바뀔 내용에 없습니다. 바뀌지 않으면 현재 내용에서 빼고, 삭제하는 조문이면 바뀔 내용에 "${left[0]} 삭제"라고 적어 주세요.`);
+      return [...after].map(([id, n]) => ({ ...make(id, before.get(id) || '', n), renumbered_from: renumbered.get(id) }));
+    }
     const start = BOUNDARY.exec(newText) || BOUNDARY.exec(oldText);
-    return { law_name: String(body.law_name || '').trim() || '직접 입력', article_id: start ? start[1].replace(/\s+/g, '') : '입력 조문', article_title: '',
-      old_text: oldText, new_text: newText, mode: 'amendment', review: true, source: '직접 입력' };
+    return [make(start ? start[1].replace(/\s+/g, '') : '입력 조문', oldText, newText)];
   }
 
   async function realignJob(job, body) {
@@ -392,14 +533,28 @@
       const m = saved.mode || a.document_context?.input_mode || a.norm_analysis?.input_mode || 'amendment';
       return { law_name: a.law_name || saved.law_name || '', article_id: a.article_id, article_title: a.article_title || '',
         old_text: String((m === 'proposed_only' ? '' : a.old_text) || ''), new_text: String(a.new_text || ''), mode: m, review: true,
-        marked: saved.marked || null, formatting: saved.formatting || a.document_context?.source?.formatting || null,
+        slot: saved.review_slot || a.review_slot || null, marked: saved.marked || null, formatting: saved.formatting || a.document_context?.source?.formatting || null,
         section: a.document_context?.source?.section, rows: a.document_context?.source?.rows };
     });
     // Context: the whole document the first time round (including articles left out by the blue filter).
     const context = (prior?.document_rows || []).filter(r => !items.some(i => i.article_id === r.article_id && squash(i.new_text) === squash(r.new_text)))
       .map(r => ({ ...r, review: false }));
     job.progress = { phase: 'aligning', filename: prior?.filename || '', detail: '조문을 다시 검토할 준비를 하고 있습니다.' };
-    return reviewDocument(job, { filename: prior?.filename || '다시 검토', all: [...items, ...context], preprocessing: prior?.preprocessing, previous: body.run_id });
+    return reviewDocument(job, { filename: prior?.filename || '다시 검토', all: [...items, ...context], preprocessing: prior?.preprocessing, previous: body.run_id, source: prior?.source_hwpx });
+  }
+
+  async function newReport(run, entries) {
+    const response = await realFetch('/review-form.hwpx');
+    if (!response.ok) throw new Fail('한글 검토서 양식을 불러오지 못했습니다. 새로고침한 뒤 다시 시도해 주세요.');
+    const laws = [...new Set(run.results.map(r => r.law_name).filter(Boolean))], modes = new Set(run.results.map(r => r.norm_analysis?.input_mode));
+    const single = modes.size === 1 && modes.has('regulation_only') ? '조        문' : run.results.some(r => r.old_text) ? '' : '제   정   안';
+    const text = (r, t) => {
+      if (!t) return '';
+      const id = String(r.article_id || ''), known = !id || id === 'unknown' || id === '입력 조문' || squash(t).startsWith(squash(id));
+      return (laws.length > 1 && r.law_name ? `｢${r.law_name}｣\n` : '') + (known ? '' : id + (r.article_title ? `(${r.article_title})` : '') + '\n') + t;
+    };
+    return HwpxReport.create(await response.arrayBuffer(), { law: laws.length === 1 ? `｢${laws[0]}｣` : run.filename || '',
+      single, rows: run.results.map((r, k) => ({ old: text(r, r.old_text), now: text(r, r.new_text), report: entries[k].report })) });
   }
 
   // ---------- downloads (same columns as the desktop app's export) ----------
@@ -492,7 +647,7 @@
     if (path.startsWith('/api/jobs/')) {
       const job = jobs.get(decodeURIComponent(path.slice('/api/jobs/'.length)));
       if (!job) throw new Fail('작업을 찾지 못했습니다. 새로고침 전에 시작한 작업은 이어서 볼 수 없습니다.', 404);
-      return { status: job.status, progress: job.progress, value: job.value, message: job.message };
+      return { status: job.status, progress: { ...job.progress, percent: percentOf(job.progress) }, value: job.value, message: job.message };
     }
     if (path === '/api/cancel') {
       const id = byOperation.get(bodyOf(init).operation_id), job = id && jobs.get(id);
@@ -507,8 +662,8 @@
       return startJob(op, job => uploadJob(job, blob, filename));
     }
     if (path === '/api/manual' && method === 'POST') {
-      const item = manualItem(bodyOf(init));
-      return startJob(op, job => reviewDocument(job, { filename: item.law_name + ' (직접 입력)', all: [item], preprocessing: { method: 'manual' } }));
+      const items = manualItems(bodyOf(init));
+      return startJob(op, job => reviewDocument(job, { filename: items[0].law_name + ' (직접 입력)', all: items, preprocessing: { method: 'manual' } }));
     }
     if (path === '/api/realign' && method === 'POST') return startJob(op, job => realignJob(job, bodyOf(init)));
     if (path === '/api/restore' && method === 'POST') {
@@ -526,7 +681,15 @@
       const format = url.searchParams.get('format');
       if (format === 'xlsx') return new Response(xlsxBlob([run]));
       if (format === 'csv') return new Response(csvBlob([run]));
-      if (format === 'json') return new Response(new Blob([JSON.stringify(run, null, 2)], { type: 'application/json' }));
+      if (format === 'hwpx') {
+        const entries = run.results.map(r => ({ slot: r.review_slot, article_id: r.article_id, report: r.norm_analysis?.report
+          || (r.norm_analysis?.identical_text ? (r.change_type === 'editorial' ? { kind: 'wording', label: '<자구 수정>', lines: [' - ' + r.regulation_reason] } : { kind: 'wording', label: '<변경 없음>', lines: [] })
+            : { kind: 'hold', label: '<판단 보류 : 담당자 확인 필요>', lines: [' - AI 검토 미완료: ' + (r.reason || '')] }) }));
+        // The uploaded review form is filled in; any other input gets a new document in the same layout.
+        const bytes = run.source_hwpx && entries.some(e => e.slot) ? await HwpxReport.fill(run.source_hwpx, entries) : await newReport(run, entries);
+        return new Response(new Blob([bytes], { type: 'application/hwp+zip' }));
+      }
+      if (format === 'json') return new Response(new Blob([JSON.stringify({ ...run, source_hwpx: undefined }, null, 2)], { type: 'application/json' }));
       throw new Fail('지원하지 않는 형식입니다.');
     }
     if (path === '/api/review-export') {

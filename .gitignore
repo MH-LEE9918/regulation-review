@@ -3,3 +3,8 @@ node_modules
 .env*
 
 .vercel
+
+output
+# 검토 요청서 원본은 올리지 않음 (저장소에 넣는 시험용 파일은 samples/)
+/*.hwpx
+__pycache__

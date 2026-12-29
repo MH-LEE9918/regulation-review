@@ -1,0 +1,11 @@
+/* Web-version additions. style.css and simple.css are copied from the desktop app by scripts/build_ui.py. */
+.download-actions .sample-forms{margin-top:0}
+.sample-csv{background:linear-gradient(160deg,#7b8798,#566274)}
+.sample-forms .sample-item:disabled{opacity:.55;cursor:default}
+.live-progress{display:flex;align-items:center;gap:14px;margin:0 0 20px;padding:14px 16px;border:1px solid #cfdcf5;border-radius:8px;background:#f5f8fe}
+.live-spinner{flex:none;width:26px;height:26px;border:3px solid #cfdcf5;border-top-color:#315bd7;border-radius:50%;animation:live-spin 1s linear infinite}
+@keyframes live-spin{to{transform:rotate(360deg)}}
+.live-times{display:flex;flex-wrap:wrap;gap:2px 22px;font-size:14px;color:#3b4658}
+.live-times strong{color:#202a3b;font-variant-numeric:tabular-nums}
+.live-steps{margin:4px 0 0;font-size:13px;color:#626c7b}
+.queue-actions #reset-input{margin-left:auto}

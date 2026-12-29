@@ -11,9 +11,14 @@ source = Path(sys.argv[1]) if len(sys.argv) > 1 else web.parent / 'LawJudge_0.1'
 public = web / 'public'
 
 HTML_EDITS = [
+    # The review written back into the uploaded HWPX (public/hwpx-report.js).
+    ('<div class="button-row"><button type="button" class="primary" data-download="xlsx">엑셀로 받기</button><button type="button" data-download="csv">CSV로 받기</button></div>',
+     '<div class="sample-forms"><button type="button" class="sample-item" data-download="hwpx"><span class="sample-icon sample-hwpx" aria-hidden="true">HWPX</span>검토서로 받기</button><button type="button" class="sample-item" data-download="xlsx"><span class="sample-icon sample-xlsx" aria-hidden="true">XLSX</span>엑셀로 받기</button><button type="button" class="sample-item" data-download="csv"><span class="sample-icon sample-csv" aria-hidden="true">CSV</span>CSV로 받기</button></div>'),
+    # Web-only looks and the live progress box (public/web.css, public/progress.js).
+    ('<link rel="stylesheet" href="/style.css">', '<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/web.css">'),
     # The web stand-in for the local server and the HWPX reader load before the screen's own script.
     ('<script src="/app.js" defer></script>',
-     '<script src="/hwpx.js" defer></script><script src="/web-backend.js" defer></script><script src="/app.js" defer></script>'),
+     '<script src="/hwpx.js" defer></script><script src="/hwpx-report.js" defer></script><script src="/web-backend.js" defer></script><script src="/app.js" defer></script><script src="/progress.js" defer></script><script src="/reset.js" defer></script>'),
     ('<span class="badge">로컬 앱</span>', '<span class="badge">웹</span>'),
     # Nothing to shut down on the web.
     ('<button id="exit" class="quiet">종료</button>', ''),
@@ -25,6 +30,12 @@ HTML_EDITS = [
      '<p class="muted small">검토 결과는 이번 접속에서만 볼 수 있습니다. 다시 접속하거나 새로고침하면 지워지니 엑셀로 받아 두세요.</p>'),
     ('새로고침하면 현재 파일과 대기 작업이 중단되고, 중단 전 완료된 조문의 결과는 보관됩니다.',
      '새로고침하면 검토가 중단되고 이번 접속의 결과도 지워집니다.'),
+    ('진행률은 조문 수 기준이며 처리시간과 비례하지 않습니다.',
+     '진행률과 남은 시간은 지금까지의 처리 속도로 계산한 어림값입니다.'),
+    ('<p class="small muted">진행률과 남은 시간은 지금까지의 처리 속도로 계산한 어림값입니다. 새로고침하면 검토가 중단되고 이번 접속의 결과도 지워집니다.</p>', ''),
+    # 초기화 button (public/reset.js).
+    ('<p id="queue-summary" class="small muted">파일을 추가해 주세요.</p>',
+     '<p id="queue-summary" class="small muted">파일을 추가해 주세요.</p><button id="reset-input" type="button" title="추가한 파일과 직접 입력한 내용을 모두 비웁니다" disabled>초기화</button>'),
 ]
 JS_EDITS = [
     ('$("exit").onclick=', 'if($("exit"))$("exit").onclick='),
@@ -50,6 +61,19 @@ JS_EDITS = [
     # while the current file finishes (the screen itself still shows one file at a time).
     ('renderQueue();let completed=0,failed=0,partialSaved=0,stopError="";',
      'renderQueue();let completed=0,failed=0,partialSaved=0,stopError="";if(window.WebBackend)WebBackend.prefetch(entries.map(e=>e.file));'),
+    # Percent by expected time (web-backend.js), no blue-mark note, and why an unchanged article skipped the AI.
+    ('const percent=Math.min(100,Math.floor(done*100/total));',
+     'const percent=progress.percent??Math.min(100,Math.floor(done*100/total));'),
+    ('\'<p class="highlight-key"><span>파랑: 원본 한글 파일에서 파란색으로 표시된 구간</span>\'+(source.restored?\' · 줄표',
+     '(source.restored||source.inherited?\'<p class="highlight-key">\':\'\')+(source.restored?\'줄표'),
+    ("(source.inherited?' · 줄표는 원문 그대로 표시':''))+'</p>'+",
+     "(source.inherited?'줄표는 원문 그대로 표시':''))+(source.restored||source.inherited?'</p>':'')+"),
+    ('if(n.identical_text)return \'<div class="judgment-prose judgment-compact"><p>현행과',
+     'if(n.identical_text)return \'<div class="judgment-prose judgment-compact"><p>\'+(n.identical_note?esc(n.identical_note)+\'</p>\':\'현행과'),
+    ("AI 심사관 검토 없이 규제심사 비대상으로 정했습니다.</p>'+",
+     "AI 심사관 검토 없이 규제심사 비대상으로 정했습니다.</p>')+"),
+    ("if(n.identical_text)return {key:'non-target',title:'규제심사 비대상',detail:'현행과 개정안 동일 → 검토 생략'};",
+     "if(n.identical_text)return {key:'non-target',title:'규제심사 비대상',detail:n.identical_note&&r.change_type==='editorial'?'실질 변경 없음 → 검토 생략':'현행과 개정안 동일 → 검토 생략'};"),
 ]
 
 def edit(text, edits, name):

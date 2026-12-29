@@ -147,7 +147,8 @@
     for (const row of [...new Set(cells.map(c => c.row))].sort((a, b) => a - b)) {
       const inRow = cells.filter(c => c.row === row);
       const oldC = inRow.find(c => OLD_HEADERS.has(squash(c.text))), newC = inRow.find(c => NEW_HEADERS.has(squash(c.text)));
-      if (newC) return { first: row, oldCol: oldC ? oldC.col : null, newCol: newC.col };
+      const reviewC = inRow.find(c => /^규제심사.*검토/.test(squash(c.text)));
+      if (newC) return { first: row, oldCol: oldC ? oldC.col : null, newCol: newC.col, reviewCol: reviewC ? reviewC.col : null };
     }
     return null;
   }
@@ -170,10 +171,10 @@
           const addr = kids(tc, 'cellAddr')[0];
           if (!addr) continue;
           const chars = cellChars(tc, blueStyles);
-          cells.push({ row: +addr.attrs.rowAddr || 0, col: +addr.attrs.colAddr || 0, chars, text: chars.map(c => c[0]).join(''),
+          cells.push({ row: +addr.attrs.rowAddr || 0, col: +addr.attrs.colAddr || 0, span: +kids(tc, 'cellSpan')[0]?.attrs.rowSpan || 1, chars, text: chars.map(c => c[0]).join(''),
             images: [...walk(tc, 'pic')].length });
         }
-        tables.push({ section: `${name}/표${index}`, cells });
+        tables.push({ section: `${name}/표${index}`, part: name, index, cells });
       }
     }
 
@@ -187,7 +188,21 @@
     for (const table of tables) {
       const lay = layout(table.cells);
       if (!lay) continue;
-      const { first, oldCol, newCol } = lay;
+      const { first, oldCol, newCol, reviewCol } = lay;
+      // "규제심사 대상여부 검토" cells: the cell covering a row, and where an article's opinion goes (its first row's cell).
+      // Only positions are used; what is already written there never reaches the review.
+      const reviewCells = reviewCol == null ? [] : table.cells.filter(c => c.col === reviewCol && c.row > first);
+      const reviewAt = row => reviewCells.find(c => row >= c.row && row < c.row + c.span);
+      const slotOf = rows => {
+        const own = [...new Set(rows.map(reviewAt).filter(Boolean).map(c => c.row))];
+        if (!own.length) return null;
+        // Beside the first marked change when there is one: an opinion next to a one-line heading row would stretch
+        // that row and push the article's own text down the page.
+        const marked = rows.find(r => reviewAt(r) && blueSpans(cellAt(r, newCol)?.chars || []).length);
+        const row = marked == null ? own[0] : reviewAt(marked).row;
+        return { part: table.part, table: table.index, col: reviewCol, row, clear: own.filter(r => r !== row) };
+      };
+      let articleNo = 0;
       let group = null, annex = null, annexUsed = false;
       const cellAt = (row, col) => col == null ? null : table.cells.find(c => c.row === row && c.col === col);
       // Group texts are kept as [char, color] lists so the blue marks keep their exact place in the joined text.
@@ -212,6 +227,7 @@
             formatting: { old_text: format(oldJoined), new_text: format(newJoined) },
             has_blue: proposedBlue.length > 0,
             images: cellsOf(oldCol, group.rows).concat(cellsOf(newCol, group.rows)).reduce((n, c) => n + c.images, 0),
+            slot: slotOf(ownRows), article_key: `${table.section}#${group.article ?? 'x' + items.length}`,
             section: table.section, rows: [...group.rows],
             source: `${table.section} ${group.rows.length > 1 ? group.rows[0] + '~' + group.rows[group.rows.length - 1] : group.rows[0]}행`,
           });
@@ -252,17 +268,32 @@
         }
         const start = BOUNDARY_START.exec(newText) || BOUNDARY_START.exec(oldText);
         if (start || /^\[?별표\s*\d+/.test(newText || oldText)) flush();
+        // Merged review cells split one article into several opinions: each merged cell is reviewed on its own,
+        // with the article's opening line repeated so the later part still says what it belongs to.
+        if (group && group.own) {
+          const before = reviewAt(group.own), here = reviewAt(row);
+          if (before && here && before !== here && (before.span > 1 || here.span > 1)) {
+            const { id, annexTitle, article, lead } = group;
+            flush();
+            const base = fromAnnex();
+            group = { id, annexTitle, article, lead, old: [...base.old, lead.old], new: [...base.new, lead.new], rows: base.rows };
+          }
+        }
         if (!group) {
           if (!oldText.trim() && !newText.trim()) continue;
-          group = { id: start ? (start[1] || start[2]) : (newText || oldText).split('\n')[0].slice(0, 70), ...fromAnnex() };
+          group = { id: start ? (start[1] || start[2]) : (newText || oldText).split('\n')[0].slice(0, 70), ...fromAnnex(), article: ++articleNo, lead: { old: oldChars, new: newChars } };
           if (annex) annexUsed = true;
         }
-        group.old.push(oldChars); group.new.push(newChars); group.rows.push(row);
+        group.old.push(oldChars); group.new.push(newChars); group.rows.push(row); group.own = row;
       }
       flush(); preserveHeading();
     }
     if (!tables.some(t => layout(t.cells))) throw new Error('현행·개정안 또는 제정안 표를 찾지 못했습니다. 신구조문대비표의 머리 칸이 "현행", "개정안"인지 확인해 주세요.');
     if (!items.length) throw new Error('표에서 분석할 조문을 찾지 못했습니다.');
+    for (const key of new Set(items.map(i => i.article_key))) {
+      const parts = items.filter(i => i.article_key === key);
+      if (parts.length > 1) parts.forEach((i, n) => { i.article_id += ` (검토 칸 ${n + 1})`; });
+    }
     const images = items.reduce((n, i) => n + i.images, 0);
     if (images) warnings.push(`조문 칸에 그림 ${images}개가 있습니다. 웹 버전은 그림 속 글자를 읽지 못하니 해당 조문은 원본과 대조해 주세요.`);
     // blue_only: when the 개정안 column has blue marks, only the marked articles are reviewed; the rest stay as context.

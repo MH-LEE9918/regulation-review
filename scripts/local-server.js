@@ -13,6 +13,19 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; ch
 const FUNCTIONS = { '/api/review': review, '/api/login': login };
 const port = Number(process.env.PORT || 3000);
 
+// A browser keeps at most 6 HTTP/1.1 requests open to one server, but 10 articles are reviewed at once. A review sent
+// with X-Ticket is answered at once with a ticket (202); its result is fetched later with GET /api/review?ticket=…
+const tickets = new Map();
+function takeTicket(fn, req) {
+  const id = crypto.randomUUID(), t = { status: 202, value: null, at: Date.now() };
+  for (const [k, old] of tickets) if (old.status !== 202 && Date.now() - old.at > 600000) tickets.delete(k); // never collected
+  tickets.set(id, t);
+  const finish = (status, value) => { t.status = status; t.value = value; t.at = Date.now(); };
+  const out = { code: 200, setHeader() {}, status(code) { out.code = code; return out; }, json(value) { finish(out.code, value); return out; } };
+  Promise.resolve(fn(req, out)).catch(error => finish(500, { error: '서버 오류가 발생했습니다: ' + String(error?.message || error).slice(0, 200) }));
+  return id;
+}
+
 http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://localhost:${port}`);
   const blocked = await middleware(new Request(url, { method: req.method, headers: req.headers }));
@@ -32,7 +45,17 @@ http.createServer(async (req, res) => {
       json(value) { res.setHeader('Content-Type', 'application/json; charset=utf-8'); res.end(JSON.stringify(value)); return shim; },
     });
     req.headers['x-forwarded-proto'] = 'http';
-    return fn(Object.assign(req, { body }), shim);
+    Object.assign(req, { body });
+    if (fn === review && req.method === 'POST' && req.headers['x-ticket']) return shim.status(202).json({ ticket: takeTicket(fn, req) });
+    const ticket = fn === review && req.method === 'GET' && url.searchParams.get('ticket');
+    if (ticket) {
+      res.setHeader('Cache-Control', 'no-store');
+      const t = tickets.get(ticket);
+      if (!t) return shim.status(404).json({ error: '검토 서버가 다시 시작되어 진행 중이던 검토가 사라졌습니다. 다시 검토해 주세요.' });
+      if (t.status !== 202) tickets.delete(ticket);
+      return shim.status(t.status).json(t.value || {});
+    }
+    return fn(req, shim);
   }
   const path = normalize(join(root, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname)));
   if (!path.startsWith(root)) { res.statusCode = 403; return res.end(); }

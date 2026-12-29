@@ -198,7 +198,7 @@ function renderProgress(progress={}){
   document.querySelectorAll('#pipeline-stages [data-phase]').forEach((element,i)=>{element.className=i<step?'done':i===step?'active':'';element.setAttribute('aria-current',i===step?'step':'false');});
   const total=Number(progress.total_articles),done=Number(progress.completed_articles)||0;
   if(total>0){
-    const percent=Math.min(100,Math.floor(done*100/total));
+    const percent=progress.percent??Math.min(100,Math.floor(done*100/total));
     $('article-progress').value=percent;
     $('progress-count').textContent=`조문 ${done}/${total}개 처리${progress.article_id&&done<total?' · 현재 '+progress.article_id:''}`;
     $('progress-percent').textContent=`${percent}% 완료 · ${100-percent}% 남음`;
@@ -349,7 +349,7 @@ function reviewOutcome(r){
   if(!r||r.model==='not_connected')return hold;
   const t=r.change_type,reg=r.is_administrative_regulation,n=r.norm_analysis||{};
   /* 2026-11-19: current and proposed texts are the same -> nothing changed; no classifier, no AI review. */
-  if(n.identical_text)return {key:'non-target',title:'규제심사 비대상',detail:'현행과 개정안 동일 → 검토 생략'};
+  if(n.identical_text)return {key:'non-target',title:'규제심사 비대상',detail:n.identical_note&&r.change_type==='editorial'?'실질 변경 없음 → 검토 생략':'현행과 개정안 동일 → 검토 생략'};
   if(n.input_mode==='regulation_only'){
     /* CSV of provisions: each row judged as it stands (행정규제 해당 / 미해당 / 판단 보류). */
     if(reg==='yes')return {key:'target',title:'행정규제 해당',detail:'조문 자체 판단'};
@@ -627,8 +627,8 @@ const ResultView = (() => {
     if(n.affair_analysis?.classification_calls===2 && !n.affair_analysis?.facts_forwarded && !String(n.workflow_version||'').startsWith('two-agent'))limits.push('이 결과는 추출 사실의 최종 판단 전달 경로가 수정되기 전에 생성된 기록입니다. 수정된 파이프라인에서 재검토하고 원문과 대조해야 합니다.');
     const proposedBasis=r.assessment_basis==='proposed_regulatory_relationship'||n.affair_analysis?.assessment_basis==='proposed_regulatory_relationship';
     if(!failed && !proposedBasis)limits.push('이 저장 결과는 현행 또는 개정안에 규제가 있으면 규제로 보던 이전 기준으로 생성됐습니다. 개정안 기준의 규제 여부는 재검토가 필요합니다.');
-    if(n.identical_text)return '<div class="judgment-prose judgment-compact"><p>현행과 개정안 원문이 띄어쓰기·줄바꿈을 빼면 <mark class="conclusion-focus">글자 하나까지 같습니다</mark>. '+
-      '바뀐 내용이 없으므로 규제의 신설·강화가 아니어서, AI 심사관 검토 없이 규제심사 비대상으로 정했습니다.</p>'+
+    if(n.identical_text)return '<div class="judgment-prose judgment-compact"><p>'+(n.identical_note?esc(n.identical_note)+'</p>':'현행과 개정안 원문이 띄어쓰기·줄바꿈을 빼면 <mark class="conclusion-focus">글자 하나까지 같습니다</mark>. '+
+      '바뀐 내용이 없으므로 규제의 신설·강화가 아니어서, AI 심사관 검토 없이 규제심사 비대상으로 정했습니다.</p>')+
       '<p class="muted">법령 조회와 AI 호출을 하지 않았으므로 이 조문에는 근거 인용이 없습니다.</p></div>';
     if(failed)return '<div class="judgment-prose" role="status"><p>이 조문은 검증된 AI 판단을 완료하지 못해 <mark class="conclusion-focus">판단을 보류</mark>했습니다. '+esc(sentence(r.reason||'AI 판단을 완료하지 못했습니다.'))+'</p>'+
       (limits.length?'<p>'+esc(join(limits.filter(l=>l!==r.reason)))+'</p>':'')+'</div>';
@@ -1144,7 +1144,7 @@ const ResultView = (() => {
     const texts='<div class="five-field-result result-sources">'+
       '<section class="result-field source-field" data-result-field="old"><h4>현행 원문</h4><pre>'+source.old+'</pre></section>'+
       '<section class="result-field source-field proposed-field" data-result-field="new"><h4>개정안 원문</h4><pre>'+source.next+'</pre>'+
-      '<p class="highlight-key"><span>파랑: 원본 한글 파일에서 파란색으로 표시된 구간</span>'+(source.restored?' · 줄표·(현행과 같음)은 현행 문구로 채워 표시'+(source.uncertain?' · 〔새 문구 위치 확인 필요〕 줄은 원문 표기 그대로':''):(source.inherited?' · 줄표는 원문 그대로 표시':''))+'</p>'+
+      (source.restored||source.inherited?'<p class="highlight-key">':'')+(source.restored?'줄표·(현행과 같음)은 현행 문구로 채워 표시'+(source.uncertain?' · 〔새 문구 위치 확인 필요〕 줄은 원문 표기 그대로':''):(source.inherited?'줄표는 원문 그대로 표시':''))+(source.restored||source.inherited?'</p>':'')+
       (source.written?'<div class="written-proposed"><p class="written-title">한글 파일 표기 그대로</p><pre>'+source.written+'</pre></div>':'')+'</section></div>';
     const provision=n.input_mode==='regulation_only';
     return '<h3 class="decision-title">'+esc(articleName||r.article_id)+'</h3>'+texts+conclusionHtml(r,row,failed)+
